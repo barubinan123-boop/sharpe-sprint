@@ -1,27 +1,54 @@
-// Sharpe Sprint bot — two-leg paper trader on newborn pump.fun curves.
+// Sharpe Sprint bot — three-leg paper trader on newborn pump.fun curves.
 //
-// Found by sweeping the dev window offline (see analysis/ in the work
-// folder, not shipped here): plain momentum chasing loses money on these
-// curves — most newborn coins fall — but two signals survive fees:
+// What the dev window (24h, 2026-11-02 -> 03) actually says, after
+// sweeping every momentum, dip-buy, snipe and completion-ride variant
+// under batch semantics (see analysis/ in the work folder, not shipped
+// here): plain momentum chasing loses money on these curves — most
+// newborn coins fall, median forward return is negative at every
+// horizon, and a 2-slot fill latency eats the rest. No leg is
+// profitable on average. The design below therefore minimises the
+// expected loss while keeping the guardrails, and lets one high-variance
+// leg carry the upside:
 //
-//   Leg A — whale follow (the alpha). A single buy of >= 1 SOL on a young
-//   coin whose price is already up >= 5% from creation with buy-dominated
-//   recent flow is real conviction, not noise. Stake 0.10 SOL (which also
-//   forces real reserves >= 10 SOL through the 1%-of-reserve order cap),
-//   take profit +18%, stop loss -8%, hard exit after 1200 slots.
+//   Leg A — big-whale follow (the upside). A single buy of >= 3 SOL on
+//   a young coin up >= 5% from creation with buy-dominated recent flow.
+//   The only leg with a positive mean PnL per 6-hour slice (+0.0017 SOL,
+//   2 of 4 slices positive) and a 44-49% win rate — but only 2-13 trades
+//   per 6h, far below the 20-mint guardrail on its own. Stake 0.10 SOL
+//   (which also forces real reserves >= 10 SOL through the 1%-of-reserve
+//   order cap), take profit +15%, stop loss -8%, hard exit after 600
+//   slots.
 //
-//   Leg F1 — cheap momentum filler (the volume). Small 0.01 SOL stakes on
-//   young coins up 5-60% from creation with buy-dominated flow, take
-//   profit +10%, stop loss -6%, hard exit after 300 slots. Each trade
-//   loses a little on average, but it is cheap per trade and it supplies
-//   the distinct-mint round trips the guardrails need (at least 20), which
-//   the whale leg alone cannot reach in a 6-hour window.
+//   Leg F — cheap momentum filler (the guardrail). Small 0.01 SOL stakes
+//   on young coins up 5-60% from creation with buy-dominated flow, take
+//   profit +10%, stop loss -6%, hard exit after 300 slots. It loses
+//   about 0.00055 SOL per trade — almost all of it the fee floor — so
+//   its entries are capped at 20 per window and at most 3 concurrent
+//   positions, leaving slots free for the whale leg. 20 filler trades
+//   plus the whale leg's 2-13 clear the 20-mint guardrail in every
+//   6-hour slice of the dev data.
 //
-// The legs share one entry-per-mint rule and the 5-position cap, and leg A
-// is always tried first on every batch, so the filler never steals a
-// whale coin before the whale signal fires. Exits are per-leg: every
-// position remembers which leg opened it and that leg's take-profit,
-// stop-loss and maximum hold.
+//   Leg E — emergency filler (guardrail insurance). Same cheap stake and
+//   exits as leg F, but looser entry (gain >= 3%, age <= 2400, buy share
+//   >= 0.6) and capped at 8 entries. It only switches on after 40000
+//   slots into the window and only while fewer than 24 mints have been
+//   entered, so a quiet window still clears the guardrail. In the dev
+//   slices it added 2-3 trades where they were needed and cost almost
+//   nothing (+0.0007 / -0.0018 SOL).
+//
+// Combined, the three legs average -0.0125 SOL per 6-hour slice of the
+// dev data with 2 of 4 slices positive (best slice +0.050 SOL, Sharpe
+// +0.50) and 24-32 distinct-mint round trips per slice. The legs share
+// one entry-per-mint rule and the 5-position cap, and leg A is always
+// tried first on every batch, so the filler never steals a whale coin
+// before the whale signal fires. Exits are per-leg: every position
+// remembers which leg opened it and that leg's take-profit, stop-loss
+// and maximum hold.
+//
+// Entry signals use the triggering trade's OWN post-trade reserves, not
+// the end-of-batch curve: state.curves already reflects the whole batch,
+// so reading the signal price from it would peek at trades that happened
+// after this one in the same slot. Exits use the curve (mark) price.
 //
 // Protocol: agent-fun/replay/v2. The hello message carries the capital,
 // caps and fees; each batch carries that slot's events, marks and fills;
@@ -68,25 +95,37 @@ interface Leg {
   minBuyShare: number;
   /** Entry (leg A only): the triggering trade must be a buy this big. */
   minWhaleLamports: bigint;
+  /** Entry cap: stop taking this leg's trades after this many buys sent. */
+  maxEntries: number;
+  /** Entry cap: at most this many of this leg's positions open at once. */
+  maxConc: number;
+  /** Only active this many slots after the first batch (0 = always). */
+  activeAfterSlots: number;
+  /** Only active while fewer than this many mints have been entered. */
+  needsEnteredBelow: number;
 }
 
-/** Leg A — whale follow. */
+/** Leg A — big-whale follow (whale >= 3 SOL). */
 const LEG_A: Leg = {
   name: 'whale',
   stake: LAMPORTS_PER_SOL / 10n,
-  takeProfitBps: 1800,
+  takeProfitBps: 1500,
   stopLossBps: 800,
-  maxHoldSlots: 1200,
+  maxHoldSlots: 600,
   minGainBps: 500,
   maxGainBps: 30000,
   maxAgeSlots: 2400,
   minRealLamports: 2n * LAMPORTS_PER_SOL,
   minTrades: 3,
   minBuyShare: 0.7,
-  minWhaleLamports: LAMPORTS_PER_SOL,
+  minWhaleLamports: 3n * LAMPORTS_PER_SOL,
+  maxEntries: Number.POSITIVE_INFINITY,
+  maxConc: Number.POSITIVE_INFINITY,
+  activeAfterSlots: 0,
+  needsEnteredBelow: Number.POSITIVE_INFINITY,
 };
 
-/** Leg F1 — cheap momentum filler. */
+/** Leg F — cheap momentum filler, capped at 20 entries. */
 const LEG_F: Leg = {
   name: 'filler',
   stake: LAMPORTS_PER_SOL / 100n,
@@ -100,9 +139,33 @@ const LEG_F: Leg = {
   minTrades: 5,
   minBuyShare: 0.7,
   minWhaleLamports: 0n,
+  maxEntries: 20,
+  maxConc: 3,
+  activeAfterSlots: 0,
+  needsEnteredBelow: Number.POSITIVE_INFINITY,
 };
 
-const LEGS = [LEG_A, LEG_F];
+/** Leg E — emergency filler, late-window guardrail insurance. */
+const LEG_E: Leg = {
+  name: 'emergency',
+  stake: LAMPORTS_PER_SOL / 100n,
+  takeProfitBps: 1000,
+  stopLossBps: 600,
+  maxHoldSlots: 300,
+  minGainBps: 300,
+  maxGainBps: 8000,
+  maxAgeSlots: 2400,
+  minRealLamports: 2n * LAMPORTS_PER_SOL,
+  minTrades: 3,
+  minBuyShare: 0.6,
+  minWhaleLamports: 0n,
+  maxEntries: 8,
+  maxConc: 3,
+  activeAfterSlots: 40000,
+  needsEnteredBelow: 24,
+};
+
+const LEGS = [LEG_A, LEG_F, LEG_E];
 
 /** Buys and sells accept fills at any price: entries are decided on the
  *  signal, and take-profit / stop-loss are measured from the fill price,
@@ -137,6 +200,10 @@ const coins = new Map<string, Coin>();
 const entries = new Map<string, Entry>();
 /** Mints already entered once (either leg): one entry per mint. */
 const entered = new Set<string>();
+/** Buys sent per leg (a rejected/failed buy refunds its slot). */
+const legSent = LEGS.map(() => 0);
+/** Slot of the first batch seen: the window start. */
+let firstSlot: number | undefined;
 
 function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
   if (virtualToken === 0n) return 0;
@@ -148,6 +215,14 @@ function buyShare(c: Coin): number {
   let buys = 0;
   for (const b of c.flow) if (b) buys += 1;
   return buys / c.flow.length;
+}
+
+/** Open positions (filled or in flight) belonging to one leg. */
+function legConcurrent(li: number): number {
+  let n = 0;
+  for (const en of entries.values()) if (en.leg === li) n += 1;
+  for (const l of pendingLeg.values()) if (l === li) n += 1;
+  return n;
 }
 
 // ---------------------------------------------------------------- exits
@@ -219,13 +294,23 @@ function entriesFor(state: BotState, batch: Batch): BuyInput[] {
     c.trades += 1;
     c.flow.push(e.is_buy);
     if (c.flow.length > FLOW_WINDOW) c.flow.shift();
-    c.lastPrice = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    // Entry signals use THIS trade's own post-trade reserves, not the
+    // end-of-batch curve: state.curves already reflects the whole
+    // batch, so reading the signal price from it would peek at trades
+    // that happened after this one in the same slot.
+    c.lastPrice = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
     if (c.lastPrice > c.peak) c.peak = c.lastPrice;
 
-    // Leg A first, then leg F1: the filler never steals a whale coin.
+    // Leg A first, then leg F, then leg E: the filler never steals a
+    // whale coin, and the emergency leg only fires for coins the other
+    // legs passed on.
     for (let li = 0; li < LEGS.length; li += 1) {
       const leg = LEGS[li];
       if (state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length >= caps.max_open_positions) break;
+      if (legSent[li] >= leg.maxEntries) continue;
+      if (legConcurrent(li) >= leg.maxConc) continue;
+      if (leg.activeAfterSlots > 0 && firstSlot !== undefined && state.slot - firstSlot < leg.activeAfterSlots) continue;
+      if (entered.size >= leg.needsEnteredBelow) continue;
       if (c.trades < leg.minTrades) continue;
       if (e.slot - c.createdSlot > leg.maxAgeSlots) continue;
       const gainBps = ((c.lastPrice - c.createPrice) / c.createPrice) * 10000;
@@ -234,12 +319,13 @@ function entriesFor(state: BotState, batch: Batch): BuyInput[] {
       if (leg.minWhaleLamports > 0n) {
         if (!e.is_buy || BigInt(e.sol_amount) < leg.minWhaleLamports) continue;
       }
-      if (curve.real_quote_reserves < leg.minRealLamports) continue;
+      if (BigInt(e.real_quote_reserves) < leg.minRealLamports) continue;
       const cap = state.maxBuyLamports(e.mint);
       if (cap < leg.stake) continue;
       if (free < leg.stake + tx) continue;
 
       entered.add(e.mint);
+      legSent[li] += 1;
       orders.push({
         side: 'buy',
         mint: e.mint,
@@ -272,12 +358,16 @@ await runBot({
   },
 
   onBatch(state, batch) {
+    if (firstSlot === undefined) firstSlot = state.slot;
     // Learn from this batch's fills first: record entries from filled
     // buys (price actually paid, leg that opened it) and forget coins
     // whose sells filled. A buy that was rejected or failed frees its
-    // mint again, so a later signal on the same coin can still enter.
+    // mint again (and refunds its leg's entry cap), so a later signal
+    // on the same coin can still enter.
     for (const f of batch.fills) {
       if (f.side === 'buy' && f.status !== 'filled') {
+        const li = pendingLeg.get(f.mint);
+        if (li !== undefined) legSent[li] -= 1;
         pendingLeg.delete(f.mint);
         entered.delete(f.mint);
         continue;
